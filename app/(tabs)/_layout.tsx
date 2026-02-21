@@ -31,6 +31,16 @@ export default function TabsLayout() {
                     ),
                 }}
             />
+            <Tabs.Screen
+                name="diagnostics"
+                options={{
+                    title: 'DIAGNOSTICS',
+                    tabBarActiveTintColor: '#00E676',
+                    tabBarIcon: ({ color, size }) => (
+                        <FontAwesome5 name="terminal" size={size} color={color} />
+                    ),
+                }}
+            />
         </Tabs>
     );
 }

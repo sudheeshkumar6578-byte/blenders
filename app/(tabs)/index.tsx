@@ -8,33 +8,42 @@ import {
     Alert,
     Animated,
     Pressable,
+    ScrollView,
     StyleSheet,
     Text,
     View,
 } from 'react-native';
 
-/**
- * HX-12 LIVE DEMO DASHBOARD
- *
- * ANDROID FIX: We do NOT use fetch(uri).blob() to read local camera files.
- * Instead we use expo-file-system to read the video as a base64 string,
- * then decode it into a Uint8Array for a safe Supabase upload on all platforms.
- */
+// ─── TYPES ────────────────────────────────────────────────────────────────────
+type LogEntry = { ts: string; ok: boolean; msg: string };
+
 export default function DashboardScreen() {
+
     // --- PERMISSIONS ---
     const [cameraPermission, requestCameraPermission] = useCameraPermissions();
     const [micPermission, requestMicPermission] = useMicrophonePermissions();
 
     // --- SOS STATE ---
     const [isSOSActive, setIsSOSActive] = useState(false);
-    const [activeAlertId, setActiveAlertId] = useState<string | null>(null);
     const [statusText, setStatusText] = useState('System Ready');
+    const [activeAlertId, setActiveAlertId] = useState<string | null>(null);
+
+    // --- DIAGNOSTICS ---
+    const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
+    const [diagRunning, setDiagRunning] = useState(false);
 
     // --- REFS ---
     const cameraRef = useRef<CameraView>(null);
     const pulseAnim = useRef(new Animated.Value(1)).current;
 
-    // ─── 1. INIT: PERMISSIONS + REALTIME ───────────────────────────────────────
+    // ─── HELPERS ─────────────────────────────────────────────────────────────
+    const log = (ok: boolean, msg: string) => {
+        const ts = new Date().toLocaleTimeString();
+        console.log(`[HX-12 DIAG ${ok ? 'OK' : 'ERR'}] ${msg}`);
+        setDiagLogs(prev => [{ ts, ok, msg }, ...prev]);
+    };
+
+    // ─── 1. INIT ──────────────────────────────────────────────────────────────
     useEffect(() => {
         (async () => {
             await requestCameraPermission();
@@ -42,9 +51,9 @@ export default function DashboardScreen() {
             await Location.requestForegroundPermissionsAsync();
         })();
 
-        // BULLETPROOF REALTIME LISTENER (Supabase v2)
+        // REALTIME LISTENER (Supabase v2)
         const channel = supabase
-            .channel('alerts')
+            .channel('sos-alerts-channel')
             .on(
                 'postgres_changes',
                 { event: 'INSERT', schema: 'public', table: 'sos_alerts' },
@@ -56,12 +65,14 @@ export default function DashboardScreen() {
                     );
                 }
             )
-            .subscribe();
+            .subscribe((status) => {
+                console.log('[HX-12] Realtime subscription status:', status);
+            });
 
         return () => { supabase.removeChannel(channel); };
     }, []);
 
-    // ─── PULSE ANIMATION ──────────────────────────────────────────────────────
+    // ─── PULSE ANIMATION ─────────────────────────────────────────────────────
     useEffect(() => {
         if (isSOSActive) {
             Animated.loop(
@@ -76,84 +87,141 @@ export default function DashboardScreen() {
         }
     }, [isSOSActive]);
 
-    // ─── 2. START SOS — IMMEDIATE BROADCAST ───────────────────────────────────
+    // ─── 2. DIAGNOSTICS — runs 4 tests live on-screen ─────────────────────────
+    const runDiagnostics = async () => {
+        setDiagRunning(true);
+        setDiagLogs([]);
+        log(true, 'Starting diagnostics...');
+
+        // TEST 1: Basic internet reachability
+        try {
+            log(true, 'TEST 1: Checking internet (fetch google)...');
+            const res = await fetch('https://www.google.com', { method: 'HEAD' });
+            log(true, `TEST 1 PASS ✅ — Status ${res.status}`);
+        } catch (e: any) {
+            log(false, `TEST 1 FAIL ❌ — No internet: ${e.message}`);
+        }
+
+        // TEST 2: Supabase URL reachability
+        try {
+            log(true, 'TEST 2: Pinging Supabase URL...');
+            const url = process.env.EXPO_PUBLIC_SUPABASE_URL!;
+            log(true, `         URL: ${url}`);
+            const res = await fetch(`${url}/rest/v1/`, { method: 'HEAD' });
+            log(true, `TEST 2 PASS ✅ — Status ${res.status}`);
+        } catch (e: any) {
+            log(false, `TEST 2 FAIL ❌ — Cannot reach Supabase: ${e.message}`);
+        }
+
+        // TEST 3: Supabase DB insert (the actual SOS insert)
+        try {
+            log(true, 'TEST 3: Inserting test row into sos_alerts...');
+            const { data, error } = await supabase
+                .from('sos_alerts')
+                .insert([{ lat: 12.9716, lng: 77.5946, status: 'active' }])
+                .select('id')
+                .single();
+            if (error) throw error;
+            log(true, `TEST 3 PASS ✅ — Inserted id: ${data?.id}`);
+
+            // TEST 3b: clean up the test row
+            await supabase.from('sos_alerts').delete().eq('id', data.id);
+            log(true, 'TEST 3b: Test row cleaned up ✅');
+        } catch (e: any) {
+            log(false, `TEST 3 FAIL ❌ — DB insert blocked: ${e.message}`);
+            log(false, '   → FIX: Run fix_rls_for_demo.sql in Supabase Dashboard');
+        }
+
+        // TEST 4: Supabase Storage upload
+        try {
+            log(true, 'TEST 4: Uploading dummy file to sos-evidence...');
+            const dummyBytes = new Uint8Array([0, 1, 2, 3]);
+            const testFileName = `_test_${Date.now()}.bin`;
+            const { error } = await supabase.storage
+                .from('sos-evidence')
+                .upload(testFileName, dummyBytes, { contentType: 'application/octet-stream', upsert: true });
+            if (error) throw error;
+            log(true, `TEST 4 PASS ✅ — Storage upload OK`);
+            // clean up
+            await supabase.storage.from('sos-evidence').remove([testFileName]);
+        } catch (e: any) {
+            log(false, `TEST 4 FAIL ❌ — Storage blocked: ${e.message}`);
+            log(false, '   → FIX: Run fix_rls_for_demo.sql in Supabase Dashboard');
+        }
+
+        log(true, '─── Diagnostics complete ───');
+        setDiagRunning(false);
+    };
+
+    // ─── 3. START SOS ─────────────────────────────────────────────────────────
     const startSOS = async () => {
         if (isSOSActive) return;
         setIsSOSActive(true);
         setStatusText('LOCATING...');
 
         try {
-            // A. Fetch location immediately
             const location = await Location.getCurrentPositionAsync({
                 accuracy: Location.Accuracy.High,
             });
             const { latitude, longitude } = location.coords;
             setStatusText('BROADCASTING...');
 
-            // B. IMMEDIATE DB INSERT (triggers Realtime for Phone 2 right now)
+            // IMMEDIATE DB INSERT — Phone 2 gets alert right now
             const { data, error: insertError } = await supabase
                 .from('sos_alerts')
                 .insert([{ lat: latitude, lng: longitude, status: 'active' }])
                 .select('id')
                 .single();
 
-            if (insertError) {
-                console.error('SOS Error [DB Insert]:', insertError);
-                throw insertError;
-            }
+            if (insertError) throw insertError;
 
             setActiveAlertId(data.id);
             setStatusText('ALERT LIVE — REC');
 
-            // C. Start recording (result is handled when Stop is pressed)
+            // Start recording in background — upload when Stop is pressed
             if (cameraRef.current) {
                 cameraRef.current.recordAsync().then(async (video) => {
                     if (video?.uri) {
                         await uploadEvidence(video.uri, data.id);
                     }
                 }).catch((err) => {
-                    console.error('SOS Error [Camera Record]:', err);
+                    console.error('[HX-12] Camera Record Error:', err);
                 });
             }
         } catch (error: any) {
-            console.error('SOS Error [startSOS]:', error);
+            console.error('[HX-12] startSOS error:', error);
             setIsSOSActive(false);
             setStatusText('Broadcast Failed');
-            Alert.alert('SOS Error', error?.message ?? 'Failed to trigger alert.');
+            Alert.alert(
+                'SOS Error',
+                `Step failed: ${error?.message ?? 'Unknown error'}\n\nRun DIAGNOSTICS below to find the cause.`
+            );
         }
     };
 
-    // ─── 3. STOP SOS — EVIDENCE SYNC ─────────────────────────────────────────
+    // ─── 4. STOP SOS ──────────────────────────────────────────────────────────
     const stopSOS = () => {
         if (!isSOSActive) return;
         setIsSOSActive(false);
         setStatusText('FINALIZING EVIDENCE...');
         try {
-            // Stopping the recording resolves the recordAsync().then() promise above
             cameraRef.current?.stopRecording();
         } catch (error: any) {
-            console.error('SOS Error [stopSOS]:', error);
+            console.error('[HX-12] stopSOS error:', error);
             setStatusText('Stop Error');
         }
     };
 
-    // ─── 4. UPLOAD EVIDENCE (ANDROID-SAFE) ───────────────────────────────────
+    // ─── 5. UPLOAD EVIDENCE (ANDROID-SAFE) ────────────────────────────────────
     const uploadEvidence = async (uri: string, alertId: string) => {
         setStatusText('SYNCING EVIDENCE...');
         try {
-            /**
-             * ANDROID FIX:
-             * fetch(uri).blob() fails on Android because the local file:// scheme
-             * cannot be used as a network request. Instead we:
-             * 1. Read the file from disk as a base64 string using expo-file-system.
-             * 2. Decode the base64 string into a Uint8Array (binary data).
-             * 3. Upload the binary data directly to Supabase Storage.
-             */
+            // Read file as base64 — works on Android, no fetch() needed
             const base64 = await FileSystem.readAsStringAsync(uri, {
                 encoding: FileSystem.EncodingType.Base64,
             });
 
-            // Decode base64 → binary safely without using fetch
+            // Decode base64 → Uint8Array
             const binaryString = decode(base64);
             const bytes = new Uint8Array(binaryString.length);
             for (let i = 0; i < binaryString.length; i++) {
@@ -166,12 +234,9 @@ export default function DashboardScreen() {
                 .from('sos-evidence')
                 .upload(fileName, bytes, { contentType: 'video/mp4', upsert: false });
 
-            if (storageError) {
-                console.error('SOS Error [Storage Upload]:', storageError);
-                throw storageError;
-            }
+            if (storageError) throw storageError;
 
-            // Update the alert row with the video evidence path
+            // Update row with video path
             await supabase
                 .from('sos_alerts')
                 .update({ video_path: fileName, status: 'resolved' })
@@ -180,9 +245,9 @@ export default function DashboardScreen() {
             setStatusText('EVIDENCE SECURED ✓');
             setTimeout(() => setStatusText('System Ready'), 3000);
         } catch (error: any) {
-            console.error('SOS Error [uploadEvidence]:', error);
+            console.error('[HX-12] uploadEvidence error:', error);
             setStatusText('Sync Failed');
-            Alert.alert('Evidence Error', error?.message ?? 'Video captured but failed to upload.');
+            Alert.alert('Evidence Error', error?.message ?? 'Upload failed.');
         } finally {
             setActiveAlertId(null);
         }
@@ -191,7 +256,7 @@ export default function DashboardScreen() {
     // ─── UI ───────────────────────────────────────────────────────────────────
     return (
         <View style={styles.container}>
-            {/* STEALTH CAMERA — always mounted for instant recording */}
+            {/* STEALTH CAMERA */}
             {cameraPermission?.granted && micPermission?.granted && (
                 <CameraView
                     ref={cameraRef}
@@ -204,6 +269,7 @@ export default function DashboardScreen() {
 
             {/* OVERLAY */}
             <View style={styles.overlay}>
+
                 {/* HEADER */}
                 <View style={styles.header}>
                     <Text style={styles.appTitle}>HX-12 DEMO</Text>
@@ -211,7 +277,7 @@ export default function DashboardScreen() {
                     <Text style={styles.statusLabel}>{statusText}</Text>
                 </View>
 
-                {/* SOS / STOP BUTTON */}
+                {/* SOS BUTTON */}
                 <View style={styles.center}>
                     <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
                         <Pressable
@@ -228,12 +294,32 @@ export default function DashboardScreen() {
                     </Text>
                 </View>
 
-                {/* FOOTER */}
-                <View style={styles.footer}>
-                    <View style={styles.badge}>
-                        <Text style={styles.badgeText}>REALTIME NODE ACTIVE</Text>
-                    </View>
+                {/* DIAGNOSTICS PANEL */}
+                <View style={styles.diagPanel}>
+                    <Pressable
+                        style={[styles.diagBtn, diagRunning && styles.diagBtnRunning]}
+                        onPress={runDiagnostics}
+                        disabled={diagRunning}
+                    >
+                        <Text style={styles.diagBtnText}>
+                            {diagRunning ? '⏳ RUNNING TESTS...' : '🔬 RUN DIAGNOSTICS'}
+                        </Text>
+                    </Pressable>
+
+                    {diagLogs.length > 0 && (
+                        <ScrollView style={styles.logBox} nestedScrollEnabled>
+                            {diagLogs.map((entry, i) => (
+                                <Text
+                                    key={i}
+                                    style={[styles.logLine, { color: entry.ok ? '#00FF00' : '#FF4444' }]}
+                                >
+                                    {entry.ts} {entry.msg}
+                                </Text>
+                            ))}
+                        </ScrollView>
+                    )}
                 </View>
+
             </View>
         </View>
     );
@@ -243,8 +329,8 @@ const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#000' },
     overlay: {
         flex: 1,
-        backgroundColor: 'rgba(0,0,0,0.85)',
-        paddingHorizontal: 30,
+        backgroundColor: 'rgba(0,0,0,0.88)',
+        paddingHorizontal: 24,
         paddingVertical: 50,
         justifyContent: 'space-between',
         alignItems: 'center',
@@ -261,9 +347,9 @@ const styles = StyleSheet.create({
     },
     center: { alignItems: 'center' },
     mainButton: {
-        width: 240,
-        height: 240,
-        borderRadius: 120,
+        width: 200,
+        height: 200,
+        borderRadius: 100,
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 8,
@@ -282,23 +368,35 @@ const styles = StyleSheet.create({
         borderColor: '#444',
         shadowColor: '#000',
     },
-    btnText: { color: '#fff', fontSize: 44, fontWeight: '900', letterSpacing: 2 },
+    btnText: { color: '#fff', fontSize: 38, fontWeight: '900', letterSpacing: 2 },
     hint: {
         color: '#444',
-        fontSize: 11,
+        fontSize: 10,
         textAlign: 'center',
-        marginTop: 38,
-        lineHeight: 20,
+        marginTop: 24,
+        lineHeight: 18,
         fontWeight: '700',
         letterSpacing: 1.5,
     },
-    footer: { alignItems: 'center' },
-    badge: {
+    // Diagnostics
+    diagPanel: { width: '100%', alignItems: 'center', gap: 8 },
+    diagBtn: {
         borderWidth: 1,
-        borderColor: '#00FF00',
-        paddingHorizontal: 15,
-        paddingVertical: 8,
-        borderRadius: 4,
+        borderColor: '#00BFFF',
+        paddingHorizontal: 20,
+        paddingVertical: 10,
+        borderRadius: 6,
     },
-    badgeText: { color: '#00FF00', fontSize: 10, fontWeight: '900', letterSpacing: 2 },
+    diagBtnRunning: { borderColor: '#555' },
+    diagBtnText: { color: '#00BFFF', fontSize: 11, fontWeight: '900', letterSpacing: 1.5 },
+    logBox: {
+        width: '100%',
+        maxHeight: 140,
+        backgroundColor: '#0a0a0a',
+        borderRadius: 6,
+        padding: 8,
+        borderWidth: 1,
+        borderColor: '#222',
+    },
+    logLine: { fontFamily: 'monospace', fontSize: 9, lineHeight: 14 },
 });
